@@ -211,3 +211,41 @@ def test_model_attribution_rejects_invalid_values_and_paths():
             model.new_request("POST", path, without_user_attribution())
     with pytest.raises(MetisError, match="attribution is required"):
         model.new_request("POST", "/v1/chat/completions", ModelAttribution("invalid"))
+
+
+def test_verify_identity_token_and_get_user():
+    import urllib.error
+    import urllib.parse
+
+    def open_request(request):
+        parsed = urllib.parse.urlsplit(request.full_url)
+        assert request.get_header("Authorization") == "Bearer token"
+        if request.get_method() == "POST" and parsed.path == "/api/runtime/v1/apps/caller-a7x2m/identity-token/verify":
+            assert request.get_header("Content-type") == "application/json"
+            if json.loads(request.data)["token"] == "expired":
+                raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"reason":"UNAUTHORIZED","message":"app identity token is invalid"}'))
+            payload = {"userId": "9007199254740993", "tenantId": "7", "role": "member", "name": "张三", "email": "a@example.test", "nonce": "n-1",
+                       "issuedAt": "2026-11-29T08:00:00Z", "expiresAt": "2026-11-29T08:05:00Z", "tokenId": "jti"}
+        elif parsed.path == "/api/runtime/v1/apps/caller-a7x2m/users/8" and urllib.parse.parse_qs(parsed.query) == {"tenant_id": ["7"]}:
+            payload = {"userId": "8", "tenantId": "7", "role": "member", "name": "张三", "avatarUrl": "/avatars/8.png", "department": "研发", "employeeNumber": "E8"}
+        else:
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b'{"reason":"NOT_FOUND","message":"application user was not found"}'))
+        return Response(json.dumps(payload).encode())
+
+    client = Client("http://platform.test", "caller-a7x2m", "token", opener=open_request, environment={})
+    claims = client.verify_identity_token("signed")
+    assert claims.user_id == "9007199254740993" and claims.tenant_id == "7" and claims.name == "张三" and claims.nonce == "n-1" and claims.token_id == "jti"
+    with pytest.raises(MetisError) as expired:
+        client.verify_identity_token("expired")
+    assert expired.value.status == 401
+    with pytest.raises(MetisError) as empty:
+        client.verify_identity_token(" ")
+    assert empty.value.reason == "INVALID_CONFIG"
+    user = client.get_user("8", "7")
+    assert user.name == "张三" and user.avatar_url == "/avatars/8.png" and user.department == "研发" and user.employee_number == "E8" and user.email == ""
+    with pytest.raises(MetisError) as missing:
+        client.get_user("9", "7")
+    assert missing.value.status == 404
+    with pytest.raises(MetisError) as invalid:
+        client.get_user("8", "x")
+    assert invalid.value.reason == "INVALID_CONFIG"

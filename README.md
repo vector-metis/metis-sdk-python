@@ -64,6 +64,20 @@ result = client.call_platform_mcp_tool("search", {"query": "guide"})
 审计。`RuntimeCapability.id`、`RuntimeSkillFile.size` 等原始 protobuf `int64/uint64` 字段
 保持十进制字符串，SDK 不隐式转换为 Python 整数。
 
+## 平台登录
+
+浏览器端用浏览器 SDK 的 `Metis.auth.login()` 取得身份令牌后交给后端。后端校验令牌，再按需读取用户资料，然后建立应用自己的会话：
+
+```python
+claims = client.verify_identity_token(token)  # 无效或过期时抛出 status 401 的 MetisError
+if claims.nonce != expected_nonce:
+    raise PermissionError("nonce mismatch")
+user = client.get_user(claims.user_id, claims.tenant_id)  # 已停用或无权使用本应用时为 status 404
+print(user.name, user.department, user.role)
+```
+
+令牌 5 分钟有效，平台不记录是否使用过；请由后端生成 `nonce` 交给前端传入 `login({ nonce })`，校验后比对。应用会话的有效期和退出由应用自己管理。`user_id`、`tenant_id` 是十进制字符串。
+
 ## 开发
 
 ```bash

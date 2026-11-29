@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- 增加 `verify_identity_token()`，校验浏览器 SDK `Metis.auth.login()` 取得的平台身份令牌。
+- 增加 `get_user()`，读取可使用本应用的用户当前资料及其在指定租户中的角色。
+
 ## 0.4.3
 
 - 增加 `list_capabilities()` 和 `read_skill_file()`，读取当前 service 可见的 MCP/Skill。

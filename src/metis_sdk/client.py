@@ -174,6 +174,36 @@ class RuntimeCapability:
 
 
 @dataclass(frozen=True)
+class IdentityClaims:
+    """平台校验通过的身份令牌内容；user_id、tenant_id 是 int64，按 ProtoJSON 保持为十进制字符串。"""
+
+    user_id: str
+    tenant_id: str
+    role: str
+    name: str
+    email: str
+    nonce: str
+    issued_at: str
+    expires_at: str
+    token_id: str
+
+
+@dataclass(frozen=True)
+class User:
+    """可使用本应用的平台用户当前资料及其在指定租户中的角色。"""
+
+    user_id: str
+    tenant_id: str
+    role: str
+    name: str
+    email: str
+    avatar_url: str
+    phone: str
+    department: str
+    employee_number: str
+
+
+@dataclass(frozen=True)
 class RuntimeSkillFileContent:
     """按需读取的 Skill 文件正文。"""
 
@@ -526,6 +556,49 @@ class Client:
             raise MetisError("MISSING_CONFIG", f"{name} is not a valid port")
         return port
 
+    def verify_identity_token(self, token: str) -> IdentityClaims:
+        """校验浏览器 SDK Metis.auth.login() 取得的身份令牌；无效或过期时抛出 status 为 401 的 MetisError。
+
+        平台不记录令牌是否使用过，应用应比对 nonce 防止重放。
+        """
+        token = (token or "").strip()
+        if not token:
+            raise MetisError("INVALID_CONFIG", "identity token is required")
+        value = self._post(self._path("identity-token", "verify"), {"token": token})
+        return IdentityClaims(**{field: str(value.get(key, "")) for field, key in _IDENTITY_FIELDS.items()})
+
+    def get_user(self, user_id: str, tenant_id: str) -> User:
+        """读取在 tenant_id 中可使用本应用的用户资料；用户已停用或无权使用时抛出 status 为 404 的 MetisError。"""
+        user_id, tenant_id = str(user_id).strip(), str(tenant_id).strip()
+        if not re.fullmatch(r"[0-9]+", user_id) or not re.fullmatch(r"[0-9]+", tenant_id):
+            raise MetisError("INVALID_CONFIG", "user and tenant IDs must be decimal strings")
+        query = urllib.parse.urlencode({"tenant_id": tenant_id})
+        value = self._get(self._path("users", user_id) + "?" + query, True)
+        return User(**{field: str(value.get(key, "")) for field, key in _USER_FIELDS.items()})
+
+    def _post(self, path: str, payload: Mapping[str, Any]) -> Any:
+        request = urllib.request.Request(
+            self.platform_endpoint + path,
+            data=json.dumps(payload).encode(),
+            method="POST",
+            headers={"Authorization": "Bearer " + self.app_token, "Content-Type": "application/json"},
+        )
+        return self._send(request)
+
+    def _send(self, request: urllib.request.Request) -> Any:
+        try:
+            with self.opener(request) as response:
+                try:
+                    return json.load(response)
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    raise MetisError("UPSTREAM_FAILURE", "runtime response is invalid", 502) from error
+        except urllib.error.HTTPError as error:
+            try:
+                payload = json.load(error)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = {}
+            raise MetisError(payload.get("reason", "UPSTREAM_FAILURE"), payload.get("message", "runtime request failed"), error.code) from error
+
     def _path(self, *parts: str) -> str:
         encoded = "/".join(urllib.parse.quote(part.strip(), safe="") for part in parts)
         return f"/api/runtime/v1/apps/{urllib.parse.quote(self.app_id, safe='')}/{encoded}"
@@ -539,22 +612,21 @@ class Client:
         headers = {"Authorization": "Bearer " + self.app_token}
         headers.update(extra_headers or {})
         request = urllib.request.Request(self.platform_endpoint + path, headers=headers)
-        try:
-            with self.opener(request) as response:
-                try:
-                    value = json.load(response)
-                except (json.JSONDecodeError, UnicodeDecodeError) as error:
-                    raise MetisError("UPSTREAM_FAILURE", "runtime response is invalid", 502) from error
-        except urllib.error.HTTPError as error:
-            try:
-                payload = json.load(error)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                payload = {}
-            raise MetisError(payload.get("reason", "UPSTREAM_FAILURE"), payload.get("message", "runtime request failed"), error.code) from error
+        value = self._send(request)
         if self.cache_ttl > 0:
             with self._lock:
                 self._cache[path] = (time.monotonic() + self.cache_ttl, value)
         return value
+
+
+_IDENTITY_FIELDS = {
+    "user_id": "userId", "tenant_id": "tenantId", "role": "role", "name": "name", "email": "email",
+    "nonce": "nonce", "issued_at": "issuedAt", "expires_at": "expiresAt", "token_id": "tokenId",
+}
+_USER_FIELDS = {
+    "user_id": "userId", "tenant_id": "tenantId", "role": "role", "name": "name", "email": "email",
+    "avatar_url": "avatarUrl", "phone": "phone", "department": "department", "employee_number": "employeeNumber",
+}
 
 
 def from_env() -> Client:
