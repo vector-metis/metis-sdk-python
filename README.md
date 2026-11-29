@@ -78,6 +78,22 @@ print(user.name, user.department, user.role)
 
 令牌 5 分钟有效，平台不记录是否使用过；请由后端生成 `nonce` 交给前端传入 `login({ nonce })`，校验后比对。应用会话的有效期和退出由应用自己管理。`user_id`、`tenant_id` 是十进制字符串。
 
+## 权限与组织
+
+应用在 manifest 中声明 `permissions` 后，后端读取用户权限并在本地判断数据授权：
+
+```python
+from metis_sdk import can, highest_level, scope, scope_allows
+
+access = client.access(user_id, tenant_id)  # 缓存 30 秒；敏感操作前传 refresh=True
+if not can(access, "ticket.export"):
+    raise PermissionError
+allowed = scope_allows(scope(access, "ticket.view"), ticket.owner_user_id, ticket.owner_org_id, user_id)
+level = highest_level(grants, access["principals"], ["read", "edit", "manage"])
+```
+
+声明 `permissions.directory` 后可读取组织目录：`organizations`、`organization_members`、`groups`、`group_members`、`search_directory`、`leads`、`subordinates`、`describe` 和 `directory_events`。保存浏览器弹窗返回的授权前，用 `describe` 确认主体属于本租户。
+
 ## 开发
 
 ```bash

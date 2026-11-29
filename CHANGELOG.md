@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- 增加应用权限（平台 ADR-0094）：`access()`、`access_many()` 读取用户的功能权限、数据范围和主体展开，缓存 30 秒，`refresh` 强制读取。
+- 增加判断函数 `can`、`scope`、`scope_allows`、`grant_matches`、`highest_level`、`parse_principal`、`valid_except_principal`，与其它语言 SDK 共用公开契约 `fixtures/access.json`。
+- 增加组织目录 `organizations()`、`organization_members()`、`groups()`、`group_members()`、`search_directory()`、`leads()`、`subordinates()`、`describe()` 和目录变更事件 `directory_events()`。
+- `User` 增加用户所属组织、用户组和职务。
+
 ## 0.5.0
 
 - 增加 `verify_identity_token()`，校验浏览器 SDK `Metis.auth.login()` 取得的平台身份令牌。

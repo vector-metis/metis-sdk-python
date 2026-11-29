@@ -14,7 +14,9 @@ import urllib.parse
 import urllib.request
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+
+from .access import AppAccess, normalize_access
 
 
 class MetisError(Exception):
@@ -201,6 +203,22 @@ class User:
     phone: str
     department: str
     employee_number: str
+    # 用户在该租户中的组织（{"id","name","primary"}）、用户组（{"id","name"}）和职务（ADR-0094）。
+    organizations: tuple[dict[str, Any], ...] = ()
+    groups: tuple[dict[str, Any], ...] = ()
+    title: str = ""
+
+
+# ACCESS_CACHE_TTL 是 access() 的缓存秒数：撤销授予后最长 30 秒在应用侧生效。
+ACCESS_CACHE_TTL = 30.0
+_DECIMAL = re.compile(r"[0-9]+")
+
+
+def _require_ids(*values: Any) -> list[str]:
+    result = [str(value).strip() for value in values]
+    if not all(_DECIMAL.fullmatch(value) for value in result):
+        raise MetisError("INVALID_CONFIG", "IDs must be decimal strings")
+    return result
 
 
 @dataclass(frozen=True)
@@ -321,6 +339,7 @@ class Client:
         self.cache_ttl = cache_ttl
         self.opener = opener or urllib.request.urlopen
         self._cache: dict[str, tuple[float, Any]] = {}
+        self._access: dict[str, tuple[float, AppAccess]] = {}
         self._lock = threading.Lock()
 
     def list_dependencies(self, refresh: bool = False) -> list[dict[str, Any]]:
@@ -574,7 +593,111 @@ class Client:
             raise MetisError("INVALID_CONFIG", "user and tenant IDs must be decimal strings")
         query = urllib.parse.urlencode({"tenant_id": tenant_id})
         value = self._get(self._path("users", user_id) + "?" + query, True)
-        return User(**{field: str(value.get(key, "")) for field, key in _USER_FIELDS.items()})
+        return User(
+            **{field: str(value.get(key, "")) for field, key in _USER_FIELDS.items()},
+            organizations=tuple(value.get("organizations") or ()),
+            groups=tuple(value.get("groups") or ()),
+            title=str(value.get("title", "")),
+        )
+
+    # ---- 应用权限与组织目录（ADR-0094） ----
+
+    def access(self, user_id: str, tenant_id: str, refresh: bool = False) -> AppAccess:
+        """返回用户在 tenant_id 中本应用的权限，缓存 30 秒；refresh=True 强制读取。
+
+        用户不是该租户有效成员时抛出 status 404 的 MetisError；应用未向租户开通时为 403。
+        """
+        user_id, tenant_id = _require_ids(user_id, tenant_id)
+        key = f"{tenant_id}:{user_id}"
+        now = time.monotonic()
+        with self._lock:
+            cached = self._access.get(key)
+        if not refresh and cached and cached[0] > now:
+            return cached[1]
+        query = urllib.parse.urlencode({"tenant_id": tenant_id})
+        value = normalize_access(self._get(self._path("users", user_id, "access") + "?" + query, True))
+        self._remember_access([value])
+        return value
+
+    def access_many(self, user_ids: Sequence[str], tenant_id: str) -> list[AppAccess]:
+        """一次读取最多 100 位用户的权限，按请求顺序返回；不是有效成员的用户不出现。结果写入缓存。"""
+        if not 1 <= len(user_ids) <= 100:
+            raise MetisError("INVALID_CONFIG", "user_ids must contain 1-100 IDs")
+        tenant, *users = _require_ids(tenant_id, *user_ids)
+        value = self._post(self._path("access") + ":batch", {"tenantId": tenant, "userIds": users})
+        items = [normalize_access(item) for item in value.get("items") or []]
+        self._remember_access(items)
+        return items
+
+    def _remember_access(self, items: list[AppAccess]) -> None:
+        expires = time.monotonic() + ACCESS_CACHE_TTL
+        with self._lock:
+            if len(self._access) > 10000:
+                self._access.clear()
+            for item in items:
+                self._access[f"{item['tenantId']}:{item['userId']}"] = (expires, item)
+
+    def _directory(self, tenant_id: str, path: str, query: Mapping[str, Any] | None = None) -> Any:
+        """读取需要目录访问的接口；未开启时抛出 reason 为 DIRECTORY_ACCESS_DISABLED 的 MetisError。结果不缓存。"""
+        (tenant,) = _require_ids(tenant_id)
+        params = [(key, item) for key, value in (query or {}).items() if value not in (None, "", 0)
+                  for item in (value if isinstance(value, (list, tuple)) else [value])]
+        params.append(("tenant_id", tenant))
+        encoded = urllib.parse.urlencode([(key, str(item).lower() if isinstance(item, bool) else str(item)) for key, item in params])
+        return self._get(self._path(*path.split("/")) + "?" + encoded, True)
+
+    def organizations(self, tenant_id: str) -> list[dict[str, Any]]:
+        """返回租户全部组织（平铺）：id、parentId、name、leads。"""
+        return self._directory(tenant_id, "directory/organizations").get("organizations") or []
+
+    def organization_members(self, tenant_id: str, organization_id: str, recursive: bool = False, page: int = 0, page_size: int = 0) -> dict[str, Any]:
+        """分页返回组织成员 {"users", "total"}；recursive 时含下级组织成员。"""
+        (organization,) = _require_ids(organization_id)
+        return self._directory(tenant_id, f"directory/organizations/{organization}/members", {"recursive": recursive, "page": page, "page_size": page_size})
+
+    def groups(self, tenant_id: str, query: str = "", page: int = 0, page_size: int = 0) -> dict[str, Any]:
+        """分页返回用户组 {"groups", "total"}，可按名称筛选。"""
+        return self._directory(tenant_id, "directory/groups", {"query": query, "page": page, "page_size": page_size})
+
+    def group_members(self, tenant_id: str, group_id: str, page: int = 0, page_size: int = 0) -> dict[str, Any]:
+        """分页返回用户组成员 {"users", "total"}。"""
+        (group,) = _require_ids(group_id)
+        return self._directory(tenant_id, f"directory/groups/{group}/members", {"page": page, "page_size": page_size})
+
+    def search_directory(self, tenant_id: str, q: str, types: Sequence[str] = (), limit: int = 0) -> list[dict[str, Any]]:
+        """按名称混合搜索 user、org、group；limit 为每类上限（最大 50）。"""
+        return self._directory(tenant_id, "directory/search", {"q": q, "types": list(types), "limit": limit}).get("items") or []
+
+    def leads(self, tenant_id: str, user_id: str, levels: int = 0) -> list[dict[str, Any]]:
+        """返回用户的负责人链，从近到远，最多 levels 级（1–10）。"""
+        (user,) = _require_ids(user_id)
+        return self._directory(tenant_id, f"users/{user}/leads", {"levels": levels}).get("levels") or []
+
+    def subordinates(self, tenant_id: str, user_id: str, recursive: bool = False) -> dict[str, Any]:
+        """返回用户担任负责人的组织的成员 {"users", "total"}。"""
+        (user,) = _require_ids(user_id)
+        return self._directory(tenant_id, f"users/{user}/subordinates", {"recursive": recursive})
+
+    def describe(self, tenant_id: str, principals: Sequence[str]) -> list[dict[str, Any]]:
+        """把主体解析为显示名（最多 200 个），按请求顺序返回；valid 为 False 表示无效或不属于本租户。
+
+        保存托管弹窗返回的授权前，后端必须用它确认所有主体属于本租户。
+        """
+        (tenant,) = _require_ids(tenant_id)
+        if not 1 <= len(principals) <= 200:
+            raise MetisError("INVALID_CONFIG", "principals must contain 1-200 items")
+        return self._post(self._path("directory", "describe"), {"tenantId": tenant, "principals": list(principals)}).get("items") or []
+
+    def directory_events(self, tenant_id: str, after: str = "", limit: int = 0) -> dict[str, Any]:
+        """从游标 after 之后读取目录变更 {"events", "nextCursor"}（保留 30 天）。
+
+        游标过期时抛出 reason 为 CURSOR_EXPIRED 的 MetisError，应用应全量重建相关数据。
+        """
+        value = dict(self._directory(tenant_id, "directory/events", {"after": after, "limit": limit}))
+        value.setdefault("events", [])
+        if not value.get("nextCursor"):
+            value["nextCursor"] = after
+        return value
 
     def _post(self, path: str, payload: Mapping[str, Any]) -> Any:
         request = urllib.request.Request(
